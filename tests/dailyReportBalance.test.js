@@ -87,16 +87,60 @@ test("checkout exactly at operational day start belongs to the previous day", ()
   });
 });
 
-test("expense daily report uses the same operational day as guests", () => {
-  const expenseReportDay = moment.tz("2026-09-06", "YYYY-MM-DD", timezone);
-  const range = getDailyReportRange(expenseReportDay, "09:30", "14:15");
-  const beforeCheckInBoundary = new Date("2026-09-06T09:29:59+05:00");
-  const afterCheckInBoundary = new Date("2026-09-06T09:30:00+05:00");
-  const beforeCheckoutBoundary = new Date("2026-09-07T14:14:59+05:00");
-  const atCheckoutBoundary = new Date("2026-09-07T14:15:00+05:00");
+test("consecutive daily reports meet at the configured check-in time", () => {
+  const range = getDailyReportRange(reportDay, "09:30");
+  const next = getDailyReportRange(reportDay.clone().add(1, "day"), "09:30");
 
-  assert.equal(beforeCheckInBoundary >= range.start, false);
-  assert.equal(afterCheckInBoundary >= range.start, true);
-  assert.equal(beforeCheckoutBoundary < range.end, true);
-  assert.equal(atCheckoutBoundary < range.end, false);
+  assert.equal(moment(range.start).tz(timezone).format("HH:mm"), "09:30");
+  assert.equal(range.end.getTime(), next.start.getTime());
+});
+
+test("morning arrival after check-in starts with zero opening debt", () => {
+  const range = getDailyReportRange(reportDay, "09:30");
+  const result = calculateDailyGuestBalance({
+    guest: { checkInAt: "2026-08-24T10:00:00+05:00" },
+    reportDay,
+    dayStart: range.start,
+    nextDayStart: range.end,
+    dailyRate: 300000,
+  });
+
+  assert.equal(result.opening.debt, 0);
+  assert.equal(result.closing.debt, 300000);
+});
+
+test("a second-day override leaves the first-day rate intact", () => {
+  const result = calculateDailyGuestBalance({
+    guest: {
+      checkInAt: "2026-08-23T13:00:00+05:00",
+      dailyRates: [{ day: 2, amount: 500000 }],
+    },
+    reportDay,
+    dayStart,
+    nextDayStart,
+    dailyRate: 300000,
+  });
+
+  assert.equal(result.currentDayRate, 500000);
+  assert.equal(result.opening.debt, 300000);
+  assert.equal(result.closing.debt, 800000);
+});
+
+test("morning checkout after the report cutoff does not add a lodging day", () => {
+  const range = getDailyReportRange(reportDay, "09:30");
+  const result = calculateDailyGuestBalance({
+    guest: {
+      checkInAt: "2026-08-23T13:00:00+05:00",
+      checkOutAt: "2026-08-24T12:00:00+05:00",
+      status: "checked_out",
+      billableDays: 1,
+    },
+    reportDay,
+    dayStart: range.start,
+    nextDayStart: range.end,
+    dailyRate: 300000,
+  });
+
+  assert.equal(result.currentDayRate, 0);
+  assert.equal(result.closing.debt, 300000);
 });

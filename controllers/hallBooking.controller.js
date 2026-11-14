@@ -2,7 +2,7 @@ const HallBooking = require("../model/HallBooking");
 const Employee = require("../model/Employee");
 const mongoose = require("mongoose");
 const response = require("../utils/response");
-const { buildCashActor, recordCashTransaction } = require("../utils/cashRegister");
+const { buildCashActor, createWithInitialCashPayments, recordCashTransaction } = require("../utils/cashRegister");
 
 const buildCreatedBy = async (user) => {
   const actor = {
@@ -122,14 +122,23 @@ const createHallBooking = async (req, res) => {
       );
     }
 
-    const booking = await HallBooking.create({
+    const bookingData = {
       ...payload,
       payments:
         payload.paidAmount > 0
           ? [{ amount: payload.paidAmount, type: "naqd", note: "Oldindan to'lov (zakalad)" }]
           : [],
       createdBy: await buildCreatedBy(req.admin),
+    };
+
+    const [booking] = await createWithInitialCashPayments({
+      model: HallBooking,
+      documents: [bookingData],
+      user: req.admin,
+      sourceType: "hall",
+      title: (item) => `Zal: ${item.customerFirstname} ${item.customerLastname}`.trim(),
     });
+    if (booking.payments.length) req.app.get("socket")?.emit("cash_updated");
 
     return response.created(res, "Zal ijarasi qo'shildi", attachRuntimeState(booking.toObject()));
   } catch (error) {

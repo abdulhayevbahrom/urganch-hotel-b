@@ -48,6 +48,33 @@ const recordCashTransaction = async ({
   );
 };
 
+const createWithInitialCashPayments = async ({ model, documents, user, sourceType, title }) => {
+  if (!isCashierUser(user) || !documents.some((doc) => doc.payments?.length)) {
+    return model.insertMany(documents, { ordered: true });
+  }
+
+  return model.db.transaction(async (session) => {
+    const created = await model.insertMany(documents, { ordered: true, session });
+    for (const doc of created) {
+      const payment = doc.payments[0];
+      if (!payment) continue;
+      await recordCashTransaction({
+        user,
+        sourceType,
+        sourceId: doc._id,
+        sourcePaymentIndex: 0,
+        title: title(doc),
+        amount: payment.amount,
+        paymentType: payment.type,
+        paidAt: payment.createdAt,
+        note: payment.note,
+        session,
+      });
+    }
+    return created;
+  });
+};
+
 const updateCashTransaction = async ({
   sourceType,
   sourceId,
@@ -81,5 +108,6 @@ module.exports = {
   buildCashActor,
   isCashierUser,
   recordCashTransaction,
+  createWithInitialCashPayments,
   updateCashTransaction,
 };

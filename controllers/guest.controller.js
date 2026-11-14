@@ -24,6 +24,7 @@ const {
 } = require("../utils/guestDailyRates");
 const {
   buildCashActor,
+  createWithInitialCashPayments,
   recordCashTransaction,
   updateCashTransaction,
 } = require("../utils/cashRegister");
@@ -441,7 +442,7 @@ const createGuest = async (req, res) => {
       return response.error(res, "VIP mehmon uchun to'lov olinmaydi");
     }
 
-    const guest = await Guest.create({
+    const guestData = {
       firstname,
       lastname,
       passport: normalizedPassport,
@@ -476,7 +477,16 @@ const createGuest = async (req, res) => {
       acceptedBy,
       checkInAt: baseCheckInAt,
       note,
+    };
+
+    const [guest] = await createWithInitialCashPayments({
+      model: Guest,
+      documents: [guestData],
+      user: req.admin,
+      sourceType: "guest",
+      title: (item) => `${item.firstname} ${item.lastname}`.trim(),
     });
+    if (guest.payments.length) req.app.get("socket")?.emit("cash_updated");
 
     let vipRequest = null;
     if (isVipRequested) {
@@ -699,7 +709,14 @@ const createGuestsBulk = async (req, res) => {
       };
     });
 
-    const createdGuests = await Guest.insertMany(docs, { ordered: true });
+    const createdGuests = await createWithInitialCashPayments({
+      model: Guest,
+      documents: docs,
+      user: req.admin,
+      sourceType: "guest",
+      title: (item) => `${item.firstname} ${item.lastname}`.trim(),
+    });
+    if (paymentPerGuest > 0) req.app.get("socket")?.emit("cash_updated");
     const vipCandidates = createdGuests.filter(
       (_, index) => !isReservation && Boolean(normalizedGuests[index]?.vip),
     );

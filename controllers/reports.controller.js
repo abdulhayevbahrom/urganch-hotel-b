@@ -51,19 +51,13 @@ const splitBalance = (balance) => ({
   debt: Math.max(0, -balance),
 });
 
-const getOperationalDay = (date) => {
-  const localDate = moment(date).tz(TIMEZONE);
-  if (localDate.hour() < 12) localDate.subtract(1, "day");
-  return localDate.startOf("day");
-};
-
 const getDailyReportRange = (
   day,
   checkinTime = "09:00",
-  checkoutTime = "12:00",
+  endTime = checkinTime,
 ) => {
   const checkin = parseTime(checkinTime);
-  const checkout = parseTime(checkoutTime);
+  const end = parseTime(endTime);
   return {
     start: day
       .clone()
@@ -75,8 +69,8 @@ const getDailyReportRange = (
     end: day
       .clone()
       .add(1, "day")
-      .hour(checkout.hour)
-      .minute(checkout.minute)
+      .hour(end.hour)
+      .minute(end.minute)
       .second(0)
       .millisecond(0)
       .toDate(),
@@ -84,10 +78,14 @@ const getDailyReportRange = (
 };
 
 const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, dailyRate }) => {
-  const checkInOperationalDay = getOperationalDay(guest.checkInAt || dayStart);
+  const checkInDay = moment(guest.checkInAt || dayStart).tz(TIMEZONE);
+  const cutoff = moment(dayStart).tz(TIMEZONE);
+  const checkInDayStart = checkInDay.clone().startOf("day")
+    .hour(cutoff.hour()).minute(cutoff.minute());
+  if (checkInDay.isBefore(checkInDayStart)) checkInDay.subtract(1, "day");
   const previousBillableDays = Math.max(
     0,
-    reportDay.clone().startOf("day").diff(checkInOperationalDay, "day"),
+    reportDay.clone().startOf("day").diff(checkInDay.startOf("day"), "day"),
   );
   const payments = (guest.payments || []).reduce(
     (totals, payment) => {
@@ -111,12 +109,15 @@ const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, 
   );
 
   const billableGuest = { ...guest, dailyRate };
-  const currentDayRate = getDailyRateForDay(
-    billableGuest,
-    previousBillableDays + 1,
-  );
-  const previousLodgingAmount = previousBillableDays
-    ? getLodgingTotal(billableGuest, previousBillableDays)
+  const finalBillableDays = guest.status === "checked_out" && guest.billableDays > 0
+    ? Number(guest.billableDays)
+    : Infinity;
+  const priorChargedDays = Math.min(previousBillableDays, finalBillableDays);
+  const currentDayRate = guest.vip || previousBillableDays >= finalBillableDays
+    ? 0
+    : getDailyRateForDay(billableGuest, previousBillableDays + 1);
+  const previousLodgingAmount = !guest.vip && priorChargedDays
+    ? getLodgingTotal(billableGuest, priorChargedDays)
     : 0;
   const opening = splitBalance(payments.beforeDay - previousLodgingAmount);
   const todayPayments =
@@ -125,7 +126,7 @@ const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, 
     opening.prepayment - opening.debt + todayPayments - currentDayRate,
   );
 
-  return { opening, closing, payments };
+  return { opening, closing, payments, currentDayRate };
 };
 
 const getDailyActiveGuestFilter = ({ dayStart, nextDayStart }) => ({
@@ -577,13 +578,7 @@ const getDailyReport = async (req, res) => {
     }
 
     const hotelSettings = await getHotelSettings();
-    // Kunlik hisobot Settings'dagi kirish vaqtidan keyingi kunning
-    // chiqish vaqtigacha bo'lgan mehmonxona oralig'ini qamrab oladi.
-    const dailyReportRange = getDailyReportRange(
-      day,
-      hotelSettings.checkinTime,
-      hotelSettings.checkoutTime,
-    );
+    const dailyReportRange = getDailyReportRange(day, hotelSettings.checkinTime);
     const dayStart = dailyReportRange.start;
     const nextDayStart = dailyReportRange.end;
 
@@ -655,20 +650,12 @@ const getDailyReport = async (req, res) => {
       const roomDoc = guest.room || {};
       const fullName = `${guest.firstname || ""} ${guest.lastname || ""}`.trim();
       const baseDailyRate = Number(guest.dailyRate || roomDoc.prices?.oddiy || 0);
-      const checkInOperationalDay = getOperationalDay(guest.checkInAt || dayStart);
-      const dayNumber = Math.max(
-        1,
-        day.clone().startOf("day").diff(checkInOperationalDay, "day") + 1,
-      );
-      const dailyRate = guest.vip
-        ? 0
-        : getDailyRateForDay({ ...guest, dailyRate: baseDailyRate }, dayNumber);
       const balance = calculateDailyGuestBalance({
         guest,
         reportDay: day,
         dayStart,
         nextDayStart,
-        dailyRate,
+        dailyRate: baseDailyRate,
       });
       return {
         roomId: roomDoc._id,
@@ -678,7 +665,7 @@ const getDailyReport = async (req, res) => {
         organization: String(guest.organization || "").trim(),
         organizationInn: String(guest.organizationInn || "").trim(),
         guestCount: 1,
-        dailyRate,
+        dailyRate: balance.currentDayRate,
         breakfast: 0,
         openingPrepayment: balance.opening.prepayment,
         openingDebt: balance.opening.debt,
