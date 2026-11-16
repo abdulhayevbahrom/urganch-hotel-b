@@ -2,6 +2,8 @@ const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const CashClosure = require("../model/CashClosure");
 const CashTransaction = require("../model/CashTransaction");
+const Guest = require("../model/Guest");
+const Room = require("../model/Room");
 const response = require("../utils/response");
 const { buildCashActor } = require("../utils/cashRegister");
 const { hasFullAccess } = require("../utils/roleAccess");
@@ -89,6 +91,18 @@ const getCashSummary = async (req, res) => {
         : Promise.resolve([]),
     ]);
 
+    const guestIds = openTransactions
+      .filter((item) => item.sourceType === "guest")
+      .map((item) => item.sourceId);
+    const guests = guestIds.length
+      ? await Guest.find({ _id: { $in: guestIds } })
+          .select("room")
+          .populate({ path: "room", model: Room, select: "roomNumber" })
+          .lean()
+      : [];
+    const roomNumbers = new Map(
+      guests.map((guest) => [String(guest._id), guest.room?.roomNumber ?? null]),
+    );
     const ownTotals = ownTotalsRows[0] || { ...emptyTotals(), count: 0 };
     const totalPages = Math.max(Math.ceil(Number(ownTotals.count || 0) / limit), 1);
 
@@ -102,7 +116,13 @@ const getCashSummary = async (req, res) => {
           total: Number(ownTotals.total || 0),
         },
         count: Number(ownTotals.count || 0),
-        transactions: openTransactions,
+        transactions: openTransactions.map((item) => ({
+          ...item,
+          roomNumber:
+            item.sourceType === "guest"
+              ? roomNumbers.get(String(item.sourceId)) ?? null
+              : null,
+        })),
         pagination: { page, limit, total: Number(ownTotals.count || 0), totalPages },
       },
       submitted: submittedClosures,
