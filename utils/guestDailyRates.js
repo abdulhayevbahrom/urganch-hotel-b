@@ -37,7 +37,7 @@ const getDailyRateForDay = (guest, day) => {
     Math.max(Number(guest?.stayDays || 1), Number(day || 1)),
     guest?.dailyRate,
   ).find((item) => item.day === Number(day));
-  return Number(rate?.amount || guest?.dailyRate || 0);
+  return Number(rate?.amount ?? guest?.dailyRate ?? 0);
 };
 
 const getLodgingTotal = (guest, billableDays = guest?.billableDays) => {

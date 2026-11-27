@@ -5,7 +5,7 @@ const Employee = require("../model/Employee");
 const Payroll = require("../model/Payroll");
 const Room = require("../model/Room");
 const response = require("../utils/response");
-const { getDailyRateForDay } = require("../utils/guestDailyRates");
+const { getDailyRateForDay, getLodgingTotal } = require("../utils/guestDailyRates");
 const { getHotelSettings, parseTime } = require("../utils/hotelSettings");
 
 const TIMEZONE = process.env.APP_TIMEZONE || "Asia/Tashkent";
@@ -18,6 +18,59 @@ const PAYMENT_TYPES = [
   { type: "bank", label: "Bank o'tkazma" },
 ];
 const MINI_BAR_CATEGORY_PATTERN = /mini\s*-?\s*bar|mini\s*bar|bar/i;
+
+const calculatePaymentShare = (rows = []) => {
+  const amounts = new Map(rows.map((row) => [row._id, Math.max(Number(row.total || 0), 0)]));
+  const total = PAYMENT_TYPES.reduce((sum, item) => sum + (amounts.get(item.type) || 0), 0);
+  const shares = PAYMENT_TYPES.map((item) => {
+    const amount = amounts.get(item.type) || 0;
+    const exactPercent = total > 0 ? amount / total * 100 : 0;
+    return { ...item, amount, percent: Math.floor(exactPercent), remainder: exactPercent % 1 };
+  });
+  if (total > 0) {
+    const missing = 100 - shares.reduce((sum, item) => sum + item.percent, 0);
+    const ranked = [...shares].sort((a, b) => b.remainder - a.remainder);
+    for (let index = 0; index < missing; index += 1) ranked[index].percent += 1;
+  }
+  return shares.map(({ remainder, ...item }) => item);
+};
+
+const getPayrollAmounts = (payroll) => {
+  if (!payroll.actions?.length) {
+    return {
+      paid: Number(payroll.paidAmount || 0),
+      bonus: Number(payroll.bonus || 0),
+      deduction: Number(payroll.deduction || 0),
+    };
+  }
+  return payroll.actions.reduce((totals, action) => {
+    const field = { payment: "paid", bonus: "bonus", deduction: "deduction" }[action.type];
+    if (field) totals[field] += Number(action.amount || 0);
+    return totals;
+  }, { paid: 0, bonus: 0, deduction: 0 });
+};
+
+const getPayrollBalance = (payroll) => {
+  const amounts = getPayrollAmounts(payroll);
+  return Number(payroll.previousBalance || 0) + Number(payroll.baseSalary || 0)
+    + amounts.bonus - amounts.deduction - amounts.paid;
+};
+
+const calculateDashboardPayroll = (payrolls = [], employees = [], previousPayrolls = []) => {
+  const employeeId = (payroll) => String(payroll.employee?._id || payroll.employee);
+  const recordedEmployees = new Set(payrolls.map(employeeId));
+  const previousByEmployee = new Map(previousPayrolls.map((payroll) => [employeeId(payroll), payroll]));
+  const paid = payrolls.reduce((sum, payroll) => sum + getPayrollAmounts(payroll).paid, 0);
+  // Sum each employee's positive balance; one overpayment cannot settle another's salary.
+  let remaining = payrolls.reduce((sum, payroll) => sum + Math.max(getPayrollBalance(payroll), 0), 0);
+  for (const employee of employees) {
+    const id = String(employee._id);
+    if (recordedEmployees.has(id)) continue;
+    const previous = previousByEmployee.get(id);
+    remaining += Math.max(Number(employee.salary || 0) + (previous ? getPayrollBalance(previous) : 0), 0);
+  }
+  return { paid, remaining };
+};
 
 const formatChange = (current, previous) => {
   const curr = Number(current || 0);
@@ -164,8 +217,15 @@ const getTodayExpectedBilling = (guests = [], targetAt, settings = {}) => {
         settings.checkinTime || "09:00",
       );
       const expectedAmount = getDailyRateForDay(guest, day);
+      let previousPayments = 0;
       const paidAmount = (guest.payments || []).reduce((sum, payment) => {
-        const paidAt = moment(payment?.createdAt).tz(TIMEZONE);
+        if (!payment?.createdAt) return sum;
+        const paidAt = moment(new Date(payment.createdAt)).tz(TIMEZONE);
+        if (!paidAt.isValid() || paidAt.isAfter(targetAt)) return sum;
+        if (paidAt.isBefore(operationalRange.start)) {
+          previousPayments += Number(payment.amount || 0);
+          return sum;
+        }
         if (
           paidAt.isValid() &&
           paidAt.isSameOrAfter(operationalRange.start) &&
@@ -175,16 +235,25 @@ const getTodayExpectedBilling = (guests = [], targetAt, settings = {}) => {
         }
         return sum;
       }, 0);
+      const previousLodging = day > 1 ? getLodgingTotal(guest, day - 1) : 0;
+      const previousServices = (guest.services || []).reduce((sum, service) => {
+        const usedAt = new Date(service.usedAt);
+        return usedAt < operationalRange.start.toDate()
+          ? sum + Number(service.totalAmount || 0) : sum;
+      }, 0);
+      const openingCredit = Math.max(previousPayments - previousLodging - previousServices, 0);
+      const prepaymentApplied = Math.min(openingCredit, Math.max(expectedAmount - paidAmount, 0));
 
       totals.expected += Number(expectedAmount || 0);
       totals.paid += Number(paidAmount || 0);
+      totals.prepaymentApplied += prepaymentApplied;
       totals.debt += Math.max(
-        Number(expectedAmount || 0) - Number(paidAmount || 0),
+        Number(expectedAmount || 0) - Number(paidAmount || 0) - prepaymentApplied,
         0,
       );
       return totals;
     },
-    { expected: 0, paid: 0, debt: 0 },
+    { expected: 0, paid: 0, prepaymentApplied: 0, debt: 0 },
   );
 };
 
@@ -232,7 +301,8 @@ const getDashboardSummary = async (req, res) => {
               },
             },
           ],
-          paymentTypes: [
+          dailyPaymentTypes: [
+            { $match: { "payments.createdAt": { $gte: anchorDayStart.toDate(), $lt: nextDayStart.toDate() } } },
             {
               $group: {
                 _id: "$payments.type",
@@ -322,28 +392,7 @@ const getDashboardSummary = async (req, res) => {
         ? Number(dailyMap.get(previousDayStart.date()) || 0)
         : previousDayRevenue;
 
-    const paymentTypeMap = {};
-    for (const item of paymentsFacetResult?.paymentTypes || []) {
-      const key = String(item?._id || "");
-      paymentTypeMap[key] = Number(item?.total || 0);
-    }
-
-    let paymentShareTotal = 0;
-    for (const value of Object.values(paymentTypeMap)) {
-      paymentShareTotal += Number(value || 0);
-    }
-
-    const paymentShare = PAYMENT_TYPES.map((item) => {
-      const amount = Number(paymentTypeMap[item.type] || 0);
-      const percent =
-        paymentShareTotal > 0 ? Math.round((amount / paymentShareTotal) * 100) : 0;
-      return {
-        type: item.type,
-        label: item.label,
-        amount,
-        percent,
-      };
-    });
+    const paymentShare = calculatePaymentShare(paymentsFacetResult?.dailyPaymentTypes || []);
 
     const weeklyRevenue = Array.from({ length: 7 }, (_, index) => {
       const dayMoment = anchorDayStart.clone().subtract(6 - index, "day");
@@ -367,7 +416,7 @@ const getDashboardSummary = async (req, res) => {
       $or: [{ checkOutAt: null }, { checkOutAt: { $gte: monthStart.toDate() } }],
     };
 
-    const [hotelSettings, activeGuests, bookedGuests, debtorsAgg = {}, arrivedCount, leftCount, pendingNextDayCount, vipCount, activeTodayGuests, expensesFacet = {}, salariesAgg = {}, payrollFundAgg = {}, roomsFacet = {}, miniBarSalesAgg = {}] =
+    const [hotelSettings, activeGuests, bookedGuests, debtorsAgg = {}, arrivedCount, leftCount, pendingNextDayCount, vipCount, activeTodayGuests, expensesFacet = {}, currentPayrolls, activeEmployees, previousPayrolls, roomsFacet = {}, miniBarSalesAgg = {}] =
       await Promise.all([
         getHotelSettings(),
         Guest.countDocuments({
@@ -416,7 +465,7 @@ const getDashboardSummary = async (req, res) => {
             { checkoutDueAt: { $gt: anchorDayStart.toDate() } },
           ],
         })
-          .select("checkInAt checkoutDueAt dailyRate dailyRates stayDays payments vip")
+          .select("checkInAt checkoutDueAt dailyRate dailyRates stayDays payments services vip")
           .lean(),
         Expense.aggregate([
           {
@@ -450,49 +499,13 @@ const getDashboardSummary = async (req, res) => {
             },
           },
         ]).then((result) => result?.[0] || {}),
-        Payroll.aggregate([
-          { $match: { month: monthKey } },
-          {
-            $project: {
-              total: {
-                $cond: [
-                  { $gt: [{ $size: { $ifNull: ["$actions", []] } }, 0] },
-                  {
-                    $sum: {
-                      $map: {
-                        input: {
-                          $filter: {
-                            input: { $ifNull: ["$actions", []] },
-                            as: "action",
-                            cond: { $eq: ["$$action.type", "payment"] },
-                          },
-                        },
-                        as: "payment",
-                        in: { $ifNull: ["$$payment.amount", 0] },
-                      },
-                    },
-                  },
-                  { $ifNull: ["$paidAmount", 0] },
-                ],
-              },
-            },
-          },
-          {
-            $group: {
-              _id: null,
-              total: { $sum: "$total" },
-            },
-          },
-        ]).then((result) => result?.[0] || {}),
-        Employee.aggregate([
-          { $match: { isActive: true } },
-          {
-            $group: {
-              _id: null,
-              total: { $sum: { $ifNull: ["$salary", 0] } },
-            },
-          },
-        ]).then((result) => result?.[0] || {}),
+        Payroll.find({ month: monthKey })
+          .select("employee baseSalary previousBalance bonus deduction paidAmount actions")
+          .lean(),
+        Employee.find({ isActive: true }).select("_id salary").lean(),
+        Payroll.find({ month: previousMonthStart.format("YYYY-MM") })
+          .select("employee baseSalary previousBalance bonus deduction paidAmount actions")
+          .lean(),
         Room.aggregate([
           {
             $group: {
@@ -566,8 +579,9 @@ const getDashboardSummary = async (req, res) => {
       value: Number(expenseDailyMap.get(index + 1) || 0),
     }));
     const expensesTotal = Number(expensesFacet?.monthlyTotal?.[0]?.total || 0);
-    const salariesPaid = Number(salariesAgg?.total || 0);
-    const payrollFund = Number(payrollFundAgg?.total || 0);
+    const payrollTotals = calculateDashboardPayroll(currentPayrolls, activeEmployees, previousPayrolls);
+    const salariesPaid = payrollTotals.paid;
+    const payrollFund = activeEmployees.reduce((sum, employee) => sum + Number(employee.salary || 0), 0);
     const monthlyExpenses = expensesTotal;
     const balance = monthRevenue - monthlyExpenses - salariesPaid;
     const monthlyChart = {
@@ -612,6 +626,7 @@ const getDashboardSummary = async (req, res) => {
         todayRevenue,
         todayExpectedRevenue,
         todayExpectedPaid,
+        todayPrepaymentApplied: todayExpectedBilling.prepaymentApplied,
         todayExpectedDebt,
         yesterdayRevenue,
         todayChange: formatChange(todayRevenue, yesterdayRevenue),
@@ -626,6 +641,7 @@ const getDashboardSummary = async (req, res) => {
         monthlyExpenses,
         salariesPaid,
         payrollFund,
+        payrollRemaining: payrollTotals.remaining,
         miniBarSales: Number(miniBarSalesAgg?.total || 0),
         balance,
       },
@@ -654,4 +670,6 @@ module.exports = {
   getDashboardOperationalRange,
   getStayDayForDate,
   getTodayExpectedBilling,
+  calculatePaymentShare,
+  calculateDashboardPayroll,
 };

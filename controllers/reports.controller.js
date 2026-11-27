@@ -77,23 +77,65 @@ const getDailyReportRange = (
   };
 };
 
-const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, dailyRate }) => {
+const getDailyGuestStayState = ({ guest, reportDay, checkinTime }) => {
+  const checkin = parseTime(checkinTime);
+  const dayStart = reportDay.clone().startOf("day")
+    .hour(checkin.hour).minute(checkin.minute);
   const checkInDay = moment(guest.checkInAt || dayStart).tz(TIMEZONE);
-  const cutoff = moment(dayStart).tz(TIMEZONE);
   const checkInDayStart = checkInDay.clone().startOf("day")
-    .hour(cutoff.hour()).minute(cutoff.minute());
+    .hour(checkin.hour).minute(checkin.minute);
   if (checkInDay.isBefore(checkInDayStart)) checkInDay.subtract(1, "day");
-  const previousBillableDays = Math.max(
-    0,
-    reportDay.clone().startOf("day").diff(checkInDay.startOf("day"), "day"),
-  );
+  const stayDayIndex = reportDay.clone().startOf("day")
+    .diff(checkInDay.startOf("day"), "day");
+  const finalBillableDays = Number(guest.billableDays || guest.stayDays) > 0
+    ? Number(guest.billableDays || guest.stayDays)
+    : Infinity;
+  const isBillableDay = stayDayIndex >= 0 && stayDayIndex < finalBillableDays &&
+    ["active", "checked_out"].includes(guest.status) &&
+    (!guest.checkOutAt || new Date(guest.checkOutAt) > dayStart.toDate());
+  return { stayDayIndex, finalBillableDays, isBillableDay };
+};
+
+const getGuestPaymentReportDay = (guest, payment, { checkinTime, checkoutTime }) => {
+  if (!payment.createdAt) return null;
+  const createdAt = new Date(payment.createdAt);
+  if (Number.isNaN(createdAt.getTime())) return null;
+  const paidAt = moment(createdAt).tz(TIMEZONE);
+  const calendarDay = paidAt.clone().startOf("day");
+  const checkin = parseTime(checkinTime);
+  const checkout = parseTime(checkoutTime);
+  const checkinAt = calendarDay.clone().hour(checkin.hour).minute(checkin.minute);
+  const checkoutAt = calendarDay.clone().hour(checkout.hour).minute(checkout.minute);
+  const reportDay = calendarDay.clone();
+  if (paidAt.isBefore(checkinAt)) reportDay.subtract(1, "day");
+
+  // During the overlap, an existing stay settles yesterday until checkout time.
+  // A new arrival (or a late payment for an older stay) belongs to today's report.
+  if (paidAt.isSameOrAfter(checkinAt) && paidAt.isSameOrBefore(checkoutAt)) {
+    const previousDay = calendarDay.clone().subtract(1, "day");
+    if (getDailyGuestStayState({ guest, reportDay: previousDay, checkinTime }).isBillableDay) {
+      return previousDay;
+    }
+  }
+  return reportDay;
+};
+
+const calculateDailyGuestBalance = ({
+  guest, reportDay, dayStart, nextDayStart, dailyRate,
+  checkinTime = moment(dayStart).tz(TIMEZONE).format("HH:mm"),
+  checkoutTime = moment(nextDayStart).tz(TIMEZONE).format("HH:mm"),
+}) => {
+  const { stayDayIndex, finalBillableDays, isBillableDay } = getDailyGuestStayState({
+    guest, reportDay, checkinTime,
+  });
+  const previousBillableDays = Math.max(0, stayDayIndex);
   const payments = (guest.payments || []).reduce(
     (totals, payment) => {
-      const createdAt = new Date(payment.createdAt);
+      const paymentDay = getGuestPaymentReportDay(guest, payment, { checkinTime, checkoutTime });
       const amount = Number(payment.amount || 0);
-      if (Number.isNaN(createdAt.getTime()) || createdAt >= nextDayStart) return totals;
+      if (!paymentDay || paymentDay.isAfter(reportDay, "day")) return totals;
 
-      if (createdAt < dayStart) {
+      if (paymentDay.isBefore(reportDay, "day")) {
         totals.beforeDay += amount;
         return totals;
       }
@@ -109,9 +151,6 @@ const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, 
   );
 
   const billableGuest = { ...guest, dailyRate };
-  const finalBillableDays = guest.status === "checked_out" && guest.billableDays > 0
-    ? Number(guest.billableDays)
-    : Infinity;
   const priorChargedDays = Math.min(previousBillableDays, finalBillableDays);
   const currentDayRate = guest.vip || previousBillableDays >= finalBillableDays
     ? 0
@@ -126,7 +165,78 @@ const calculateDailyGuestBalance = ({ guest, reportDay, dayStart, nextDayStart, 
     opening.prepayment - opening.debt + todayPayments - currentDayRate,
   );
 
-  return { opening, closing, payments, currentDayRate };
+  return { opening, closing, payments, currentDayRate, isBillableDay };
+};
+
+const buildDailyReportGuestRows = (candidates, context) => {
+  const rooms = new Map();
+  const guestIds = new Set();
+  const occupiedRoomIds = new Set();
+  let guestCount = 0;
+  let debtors = 0;
+  for (const guest of candidates) {
+    const room = guest.room || {};
+    const balance = calculateDailyGuestBalance({
+      ...context,
+      guest,
+      dailyRate: Number(guest.dailyRate ?? room.prices?.oddiy ?? 0),
+    });
+    if (!balance.isBillableDay) continue;
+
+    guestIds.add(String(guest._id));
+    occupiedRoomIds.add(String(room._id || guest.room));
+    guestCount += 1;
+    if (balance.closing.debt > 0) debtors += 1;
+    const organization = String(guest.organization || "").trim();
+    const organizationInn = String(guest.organizationInn || "").trim();
+    // Different tariffs and organizations need distinct rows, never an average.
+    const key = JSON.stringify([String(room._id), balance.currentDayRate, organization, organizationInn]);
+    if (!rooms.has(key)) {
+      rooms.set(key, {
+        rowId: key,
+        roomId: room._id,
+        roomNumber: room.roomNumber || "-",
+        floor: room.floor || "-",
+        korpus: room.korpus || "-",
+        organization,
+        organizationInn,
+        guestCount: 0,
+        unitDailyRate: balance.currentDayRate,
+        dailyRate: 0,
+        openingPrepayment: 0,
+        openingDebt: 0,
+        cash: 0,
+        card: 0,
+        click: 0,
+        transfer: 0,
+        fullName: [],
+        closingPrepayment: 0,
+        closingDebt: 0,
+      });
+    }
+    const row = rooms.get(key);
+    row.guestCount += 1;
+    row.dailyRate += balance.currentDayRate;
+    row.openingPrepayment += balance.opening.prepayment;
+    row.openingDebt += balance.opening.debt;
+    row.cash += balance.payments.cash;
+    row.card += balance.payments.card;
+    row.click += balance.payments.click;
+    row.transfer += balance.payments.transfer;
+    row.closingPrepayment += balance.closing.prepayment;
+    row.closingDebt += balance.closing.debt;
+    row.fullName.push(`${guest.firstname || ""} ${guest.lastname || ""}`.trim());
+  }
+  return {
+    guests: [...rooms.values()].map((row) => ({
+      ...row,
+      fullName: row.fullName.filter(Boolean).join("\n"),
+    })).sort(compareRoomRows),
+    guestIds,
+    guestCount,
+    debtors,
+    occupiedRooms: occupiedRoomIds.size,
+  };
 };
 
 const getDailyActiveGuestFilter = ({ dayStart, nextDayStart }) => ({
@@ -578,20 +688,35 @@ const getDailyReport = async (req, res) => {
     }
 
     const hotelSettings = await getHotelSettings();
-    const dailyReportRange = getDailyReportRange(day, hotelSettings.checkinTime);
-    const dayStart = dailyReportRange.start;
-    const nextDayStart = dailyReportRange.end;
+    const dailyReportRange = getDailyReportRange(
+      day, hotelSettings.checkinTime, hotelSettings.checkoutTime,
+    );
+    const operationalRange = getDailyReportRange(day, hotelSettings.checkinTime);
+    const dayStart = operationalRange.start;
+    const nextDayStart = operationalRange.end;
+    const paymentWindow = {
+      $gte: dayStart,
+      $lte: new Date(Math.max(dailyReportRange.end.getTime(), nextDayStart.getTime())),
+    };
 
-    const [guestPaymentRows, hallPaymentRows, expenses, servicesAgg, activeGuests, totalRooms] =
+    const [guestPaymentCandidates, hallPaymentRows, expenses, servicesAgg, activeGuests, totalRooms] =
       await Promise.all([
         Guest.aggregate([
           { $unwind: "$payments" },
-          { $match: { "payments.createdAt": { $gte: dayStart, $lt: nextDayStart } } },
+          { $match: { "payments.createdAt": paymentWindow } },
           { $lookup: { from: "rooms", localField: "room", foreignField: "_id", as: "roomDoc" } },
           { $unwind: { path: "$roomDoc", preserveNullAndEmptyArrays: true } },
           { $sort: { "payments.createdAt": 1 } },
           { $project: {
             _id: 0,
+            guestId: "$_id",
+            guest: {
+              status: "$status",
+              checkInAt: "$checkInAt",
+              checkOutAt: "$checkOutAt",
+              stayDays: "$stayDays",
+              billableDays: "$billableDays",
+            },
             amount: { $ifNull: ["$payments.amount", 0] },
             type: "$payments.type",
             createdAt: "$payments.createdAt",
@@ -634,6 +759,10 @@ const getDailyReport = async (req, res) => {
         Room.countDocuments({ createdAt: { $lt: nextDayStart } }),
       ]);
 
+    const guestPaymentRows = guestPaymentCandidates.filter((payment) => {
+      const paymentDay = getGuestPaymentReportDay(payment.guest, payment, hotelSettings);
+      return paymentDay?.isSame(day, "day");
+    }).map(({ guest, ...payment }) => payment);
     const payments = [...guestPaymentRows, ...hallPaymentRows]
       .sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     const paymentTotals = payments.reduce(
@@ -646,66 +775,17 @@ const getDailyReport = async (req, res) => {
       { total: 0, naqd: 0, karta: 0, click: 0, bank: 0 },
     );
     const expenseTotal = expenses.reduce((sum, item) => sum + Number(item.amount || 0), 0);
-    const activeGuestRows = activeGuests.map((guest) => {
-      const roomDoc = guest.room || {};
-      const fullName = `${guest.firstname || ""} ${guest.lastname || ""}`.trim();
-      const baseDailyRate = Number(guest.dailyRate || roomDoc.prices?.oddiy || 0);
-      const balance = calculateDailyGuestBalance({
-        guest,
-        reportDay: day,
-        dayStart,
-        nextDayStart,
-        dailyRate: baseDailyRate,
-      });
-      return {
-        roomId: roomDoc._id,
-        roomNumber: roomDoc.roomNumber || "-",
-        floor: roomDoc.floor || "-",
-        korpus: roomDoc.korpus || "-",
-        organization: String(guest.organization || "").trim(),
-        organizationInn: String(guest.organizationInn || "").trim(),
-        guestCount: 1,
-        dailyRate: balance.currentDayRate,
-        breakfast: 0,
-        openingPrepayment: balance.opening.prepayment,
-        openingDebt: balance.opening.debt,
-        cash: balance.payments.cash,
-        card: balance.payments.card,
-        click: balance.payments.click,
-        transfer: balance.payments.transfer,
-        fullName,
-        closingPrepayment: balance.closing.prepayment,
-        closingDebt: balance.closing.debt,
-      };
+    const guestReport = buildDailyReportGuestRows(activeGuests, {
+      reportDay: day, dayStart, nextDayStart,
+      checkinTime: hotelSettings.checkinTime,
+      checkoutTime: hotelSettings.checkoutTime,
     });
-    const groupedGuestRows = Array.from(
-      activeGuestRows.reduce((rooms, guest) => {
-        const key = String(guest.roomId || guest.roomNumber || "");
-        const current = rooms.get(key);
-        if (!current) {
-          rooms.set(key, { ...guest, fullName: [guest.fullName] });
-          return rooms;
-        }
-        current.fullName.push(guest.fullName);
-        current.guestCount += guest.guestCount;
-        current.openingPrepayment += guest.openingPrepayment;
-        current.openingDebt += guest.openingDebt;
-        current.cash += guest.cash;
-        current.card += guest.card;
-        current.click += guest.click;
-        current.transfer += guest.transfer;
-        current.closingPrepayment += guest.closingPrepayment;
-        current.closingDebt += guest.closingDebt;
-        current.dailyRate += guest.dailyRate;
-        current.organization = current.organization || guest.organization;
-        current.organizationInn = current.organizationInn || guest.organizationInn;
-        return rooms;
-      }, new Map()).values(),
-    ).map((guest) => ({
-      ...guest,
-      fullName: guest.fullName.filter(Boolean).join("\n"),
-    })).sort(compareRoomRows);
-    const occupiedRooms = groupedGuestRows.length;
+    const groupedGuestRows = guestReport.guests;
+    const occupiedRooms = guestReport.occupiedRooms;
+    const otherPayments = [
+      ...guestPaymentRows.filter((payment) => !guestReport.guestIds.has(String(payment.guestId))),
+      ...hallPaymentRows,
+    ].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
     const arrivals = await Guest.countDocuments({ checkInAt: { $gte: dayStart, $lt: nextDayStart } });
     const departures = await Guest.countDocuments({ checkOutAt: { $gte: dayStart, $lt: nextDayStart } });
 
@@ -713,6 +793,13 @@ const getDailyReport = async (req, res) => {
       date: day.format("YYYY-MM-DD"),
       timezone: TIMEZONE,
       generatedAt: new Date().toISOString(),
+      period: {
+        start: dailyReportRange.start,
+        end: dailyReportRange.end,
+        checkinTime: hotelSettings.checkinTime,
+        checkoutTime: hotelSettings.checkoutTime,
+      },
+      otherPayments,
       revenue: {
         total: paymentTotals.total,
         room: guestPaymentRows.reduce((sum, item) => sum + Number(item.amount || 0), 0),
@@ -740,10 +827,10 @@ const getDailyReport = async (req, res) => {
         availableRooms: Math.max(0, Number(totalRooms || 0) - occupiedRooms),
         arrivals,
         departures,
-        guests: activeGuests.length,
+        guests: guestReport.guestCount,
       },
       debt: {
-        debtors: groupedGuestRows.filter((row) => row.closingDebt > 0).length,
+        debtors: guestReport.debtors,
         total: groupedGuestRows.reduce((sum, row) => sum + row.closingDebt, 0),
       },
       guests: groupedGuestRows,
@@ -755,6 +842,8 @@ const getDailyReport = async (req, res) => {
 
 module.exports = {
   calculateDailyGuestBalance,
+  getGuestPaymentReportDay,
+  buildDailyReportGuestRows,
   getDailyReportRange,
   getDailyActiveGuestFilter,
   getDailyReport,
