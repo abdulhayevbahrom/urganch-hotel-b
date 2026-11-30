@@ -6,6 +6,7 @@ const Guest = require("../model/Guest");
 const Room = require("../model/Room");
 const response = require("../utils/response");
 const { buildCashActor } = require("../utils/cashRegister");
+const { getOpenCashAmount, planCashClosure, applyCashAllocation } = require("../utils/cashClosure");
 const { hasFullAccess } = require("../utils/roleAccess");
 const { getHotelSettings, parseTime } = require("../utils/hotelSettings");
 
@@ -36,6 +37,7 @@ const buildCashFilter = (req, extra = {}) => {
 
 const getTotalsAggregation = (filter) => [
   { $match: filter },
+  { $set: { amount: { $subtract: ["$amount", { $ifNull: ["$allocatedAmount", 0] }] } } },
   {
     $group: {
       _id: null,
@@ -74,6 +76,7 @@ const getCashSummary = async (req, res) => {
       canSeeAllCash(req.admin)
         ? CashTransaction.aggregate([
             { $match: { status: "open" } },
+            { $set: { amount: { $subtract: ["$amount", { $ifNull: ["$allocatedAmount", 0] }] } } },
             {
               $group: {
                 _id: "$cashier.userId",
@@ -118,6 +121,7 @@ const getCashSummary = async (req, res) => {
         count: Number(ownTotals.count || 0),
         transactions: openTransactions.map((item) => ({
           ...item,
+          amount: getOpenCashAmount(item),
           roomNumber:
             item.sourceType === "guest"
               ? roomNumbers.get(String(item.sourceId)) ?? null
@@ -242,30 +246,32 @@ const closeCash = async (req, res) => {
       const openTransactions = await CashTransaction.find({
         status: "open",
         "cashier.userId": userId,
-      }).session(session);
+      }).sort({ paidAt: 1, _id: 1 }).session(session);
       if (!openTransactions.length) {
         throw new Error("Yopiladigan ochiq to'lovlar yo'q");
       }
 
-      const totals = summarizeTransactions(openTransactions);
+      const { totals, allocations } = planCashClosure(openTransactions, req.body.amounts);
       const closure = await CashClosure.create(
         [{
           cashier: buildCashActor(req.admin),
           totals,
           countedCash,
           difference: countedCash - Number(totals.naqd || 0),
-          transactionCount: openTransactions.length,
+          transactionCount: allocations.length,
+          allocations,
           note,
           status: "submitted",
         }],
         { session },
       );
 
-      await CashTransaction.updateMany(
-        { _id: { $in: openTransactions.map((item) => item._id) } },
-        { $set: { status: "submitted", closure: closure[0]._id } },
-        { session },
-      );
+      const byId = new Map(openTransactions.map((item) => [String(item._id), item]));
+      for (const allocation of allocations) {
+        const transaction = byId.get(String(allocation.transaction));
+        applyCashAllocation(transaction, allocation.amount, "submit");
+        await transaction.save({ session });
+      }
 
       payload = closure[0];
     });
@@ -277,11 +283,9 @@ const closeCash = async (req, res) => {
     });
     return response.success(res, "Kassa yopildi va adminga yuborildi", payload);
   } catch (error) {
-    const message =
-      error.message === "Yopiladigan ochiq to'lovlar yo'q"
-        ? error.message
-        : "Kassani yopishda xatolik";
-    if (message === error.message) return response.error(res, message);
+    if (error.code === "CASH_CLOSE_INVALID" || error.message === "Yopiladigan ochiq to'lovlar yo'q") {
+      return response.error(res, error.message);
+    }
     return response.serverError(res, error.message);
   } finally {
     session.endSession();
@@ -313,16 +317,26 @@ const decideCashClosure = async (req, res) => {
       closure.approvedAt = new Date();
       await closure.save({ session });
 
-      await CashTransaction.updateMany(
-        { closure: closure._id },
-        {
-          $set: {
-            status: nextStatus === "approved" ? "approved" : "open",
-            closure: nextStatus === "approved" ? closure._id : null,
+      if (closure.allocations?.length) {
+        for (const allocation of closure.allocations) {
+          const transaction = await CashTransaction.findById(allocation.transaction).session(session);
+          if (!transaction) throw new Error("Kassa to'lovi topilmadi");
+          applyCashAllocation(transaction, allocation.amount, action);
+          await transaction.save({ session });
+        }
+      } else {
+        // Closures created before partial handovers keep their original lifecycle.
+        await CashTransaction.updateMany(
+          { closure: closure._id },
+          {
+            $set: {
+              status: nextStatus === "approved" ? "approved" : "open",
+              closure: nextStatus === "approved" ? closure._id : null,
+            },
           },
-        },
-        { session },
-      );
+          { session },
+        );
+      }
       payload = closure;
     });
 

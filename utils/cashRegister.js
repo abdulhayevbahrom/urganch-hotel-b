@@ -91,7 +91,7 @@ const updateCashTransaction = async ({
     sourcePaymentIndex,
   }).session(session);
   if (!transaction) return null;
-  if (transaction.status !== "open") {
+  if (transaction.status !== "open" || Number(transaction.allocatedAmount || 0) > 0) {
     const error = new Error("Topshirilgan yoki tasdiqlangan to'lovni o'zgartirib bo'lmaydi");
     error.code = "CASH_TRANSACTION_LOCKED";
     throw error;

@@ -6,6 +6,17 @@ const closeCashSchema = {
   additionalProperties: false,
   properties: {
     countedCash: { type: "number", minimum: 0 },
+    amounts: {
+      type: "object",
+      additionalProperties: false,
+      minProperties: 1,
+      properties: {
+        naqd: { type: "number", minimum: 0 },
+        karta: { type: "number", minimum: 0 },
+        click: { type: "number", minimum: 0 },
+        bank: { type: "number", minimum: 0 },
+      },
+    },
     note: { type: "string", maxLength: 500 },
   },
 };

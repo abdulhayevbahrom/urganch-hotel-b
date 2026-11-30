@@ -47,6 +47,14 @@ const cashClosureSchema = new mongoose.Schema(
       default: 0,
       min: 0,
     },
+    allocations: {
+      type: [{
+        _id: false,
+        transaction: { type: mongoose.Schema.Types.ObjectId, ref: "CashTransaction", required: true },
+        amount: { type: Number, required: true, min: 0 },
+      }],
+      default: undefined,
+    },
     note: {
       type: String,
       trim: true,

@@ -202,17 +202,19 @@ const getDashboardOperationalRange = (
 };
 
 const getTodayExpectedBilling = (guests = [], targetAt, settings = {}) => {
-  const operationalRange = getDashboardOperationalRange(
-    targetAt,
-    settings.checkinTime || "09:00",
-    settings.checkoutTime || "12:00",
-  );
   return guests.reduce(
     (totals, guest) => {
       if (guest?.vip) return totals;
+      const checkout = guest.checkOutAt ? new Date(guest.checkOutAt) : null;
+      const billingAt = checkout && checkout < new Date(targetAt) ? checkout : targetAt;
+      const operationalRange = getDashboardOperationalRange(
+        billingAt,
+        settings.checkinTime || "09:00",
+        settings.checkoutTime || "12:00",
+      );
       const day = getStayDayForDate(
         guest.checkInAt,
-        targetAt,
+        billingAt,
         settings.checkoutTime || "12:00",
         settings.checkinTime || "09:00",
       );
@@ -221,7 +223,7 @@ const getTodayExpectedBilling = (guests = [], targetAt, settings = {}) => {
       const paidAmount = (guest.payments || []).reduce((sum, payment) => {
         if (!payment?.createdAt) return sum;
         const paidAt = moment(new Date(payment.createdAt)).tz(TIMEZONE);
-        if (!paidAt.isValid() || paidAt.isAfter(targetAt)) return sum;
+        if (!paidAt.isValid() || paidAt.isAfter(billingAt)) return sum;
         if (paidAt.isBefore(operationalRange.start)) {
           previousPayments += Number(payment.amount || 0);
           return sum;
@@ -259,7 +261,14 @@ const getTodayExpectedBilling = (guests = [], targetAt, settings = {}) => {
 
 const getDashboardSummary = async (req, res) => {
   try {
-    const base = getMonthBase(req.query.month);
+    const requestedDate = req.query.date
+      ? moment.tz(req.query.date, "YYYY-MM-DD", true, TIMEZONE)
+      : null;
+    if (requestedDate && !requestedDate.isValid()) {
+      return response.error(res, "Sana YYYY-MM-DD formatida bo'lishi kerak");
+    }
+    // Daily and monthly figures always describe the same selected month.
+    const base = requestedDate ? requestedDate.clone().startOf("month") : getMonthBase(req.query.month);
     const monthKey = base.format("YYYY-MM");
     const monthStart = base.clone().startOf("month");
     const nextMonthStart = base.clone().add(1, "month").startOf("month");
@@ -270,6 +279,12 @@ const getDashboardSummary = async (req, res) => {
     let anchor = now.clone();
     if (now.isBefore(monthStart)) anchor = monthStart.clone().endOf("day");
     if (now.isAfter(monthEnd)) anchor = monthEnd.clone().endOf("day");
+    if (requestedDate) {
+      anchor = requestedDate.isSame(now, "day")
+        ? now.clone()
+        : requestedDate.clone().endOf("day");
+    }
+    const useDateSnapshot = requestedDate && !requestedDate.isSame(now, "day");
 
     const anchorDayStart = anchor.clone().startOf("day");
     const nextDayStart = anchorDayStart.clone().add(1, "day");
@@ -415,11 +430,26 @@ const getDashboardSummary = async (req, res) => {
       checkInAt: { $lte: monthEnd.toDate() },
       $or: [{ checkOutAt: null }, { checkOutAt: { $gte: monthStart.toDate() } }],
     };
+    // Historical cards describe guests still staying at the selected day's end.
+    // Today's cards retain the live active-status rules used without a date filter.
+    const dailyGuestFilter = {
+      checkInAt: { $lt: nextDayStart.toDate() },
+      $or: [
+        { status: "checked_out", checkOutAt: { $gt: anchor.toDate() } },
+        {
+          status: "active",
+          $or: [
+            { checkoutDueAt: null },
+            { checkoutDueAt: { $gt: anchor.toDate() } },
+          ],
+        },
+      ],
+    };
 
     const [hotelSettings, activeGuests, bookedGuests, debtorsAgg = {}, arrivedCount, leftCount, pendingNextDayCount, vipCount, activeTodayGuests, expensesFacet = {}, currentPayrolls, activeEmployees, previousPayrolls, roomsFacet = {}, miniBarSalesAgg = {}] =
       await Promise.all([
         getHotelSettings(),
-        Guest.countDocuments({
+        Guest.countDocuments(useDateSnapshot ? dailyGuestFilter : {
           ...overlapMonthFilter,
           status: "active",
         }),
@@ -452,12 +482,12 @@ const getDashboardSummary = async (req, res) => {
           status: "booked",
           bookedForAt: { $gte: nextDayStart.toDate(), $lt: dayAfterNextStart.toDate() },
         }),
-        Guest.countDocuments({
+        Guest.countDocuments(useDateSnapshot ? { ...dailyGuestFilter, vip: true } : {
           vip: true,
           checkInAt: { $lte: nextDayStart.toDate() },
           $or: [{ checkOutAt: null }, { checkOutAt: { $gte: anchorDayStart.toDate() } }],
         }),
-        Guest.find({
+        Guest.find(useDateSnapshot ? dailyGuestFilter : {
           status: "active",
           checkInAt: { $lt: nextDayStart.toDate() },
           $or: [
@@ -465,7 +495,7 @@ const getDashboardSummary = async (req, res) => {
             { checkoutDueAt: { $gt: anchorDayStart.toDate() } },
           ],
         })
-          .select("checkInAt checkoutDueAt dailyRate dailyRates stayDays payments services vip")
+          .select("checkInAt checkOutAt checkoutDueAt dailyRate dailyRates stayDays payments services vip")
           .lean(),
         Expense.aggregate([
           {
@@ -620,6 +650,7 @@ const getDashboardSummary = async (req, res) => {
 
     return response.success(res, "Dashboard ma'lumotlari", {
       month: monthKey,
+      date: anchorDayStart.format("YYYY-MM-DD"),
       timezone: TIMEZONE,
       generatedAt: new Date().toISOString(),
       kpis: {

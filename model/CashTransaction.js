@@ -36,6 +36,8 @@ const cashTransactionSchema = new mongoose.Schema(
       required: true,
       min: 1,
     },
+    allocatedAmount: { type: Number, default: 0, min: 0 },
+    pendingAmount: { type: Number, default: 0, min: 0 },
     paymentType: {
       type: String,
       enum: ["naqd", "karta", "bank", "click"],
