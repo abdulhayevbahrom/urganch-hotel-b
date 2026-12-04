@@ -269,18 +269,11 @@ const getReportsSummary = async (req, res) => {
     }
 
     const hotelSettings = await getHotelSettings();
-    const reportStart = getDailyReportRange(
-      fromDay,
-      hotelSettings.checkinTime,
-      hotelSettings.checkoutTime,
-    ).start;
-    const reportEnd = getDailyReportRange(
-      toDay,
-      hotelSettings.checkinTime,
-      hotelSettings.checkoutTime,
-    ).end;
+    // Summary totals use calendar dates, like the dashboard monthly totals.
+    const reportStart = fromDay.clone().startOf("day").toDate();
+    const reportEnd = toDay.clone().add(1, "day").startOf("day").toDate();
 
-    const [paymentsAgg = {}, expensesAgg = {}, roomStatusAgg = {}, bookingStats = {}, hallStats = {}, servicesAgg = {}, guestStats = {}, blacklistedCount, vipPendingCount, loyalGuestsCount, activeEmployees, activeServices] =
+    const [paymentsAgg = {}, expensesAgg = {}, roomStatusAgg = {}, bookingStats = {}, hallStats = {}, servicesAgg = {}, guestStats = {}, blacklistedCount, vipPendingCount, loyalGuestsCount, activeEmployees, activeServices, arrivalsAgg = {}] =
       await Promise.all([
         Guest.aggregate([
           { $unwind: "$payments" },
@@ -402,7 +395,7 @@ const getReportsSummary = async (req, res) => {
               booked: [
                 {
                   $match: {
-                    status: "booked",
+                    status: { $ne: "cancelled" },
                     bookedForAt: {
                       $gte: reportStart,
                       $lt: reportEnd,
@@ -415,6 +408,7 @@ const getReportsSummary = async (req, res) => {
                 {
                   $match: {
                     status: "active",
+                    checkInAt: { $gte: reportStart, $lt: reportEnd },
                     checkoutDueAt: { $lt: new Date() },
                   },
                 },
@@ -432,10 +426,8 @@ const getReportsSummary = async (req, res) => {
         HallBooking.aggregate([
           {
             $match: {
-              createdAt: {
-                $gte: reportStart,
-                $lt: reportEnd,
-              },
+              startDate: { $gte: reportStart, $lt: reportEnd },
+              status: { $ne: "canceled" },
             },
           },
           {
@@ -497,7 +489,7 @@ const getReportsSummary = async (req, res) => {
                     checkInAt: { $lt: reportEnd },
                     $or: [
                       { checkOutAt: null },
-                      { checkOutAt: { $gt: reportStart } },
+                      { checkOutAt: { $gte: reportStart } },
                     ],
                   },
                 },
@@ -537,18 +529,74 @@ const getReportsSummary = async (req, res) => {
             $group: {
               _id: "$passport",
               visits: { $sum: 1 },
+              inRange: { $sum: { $cond: [{ $and: [
+                { $gte: ["$checkInAt", reportStart] },
+                { $lt: ["$checkInAt", reportEnd] },
+                { $in: ["$status", ["active", "checked_out"]] },
+              ] }, 1, 0] } },
             },
           },
           {
             $match: {
               _id: { $nin: [null, ""] },
               visits: { $gt: 1 },
+              inRange: { $gt: 0 },
             },
           },
           { $count: "count" },
         ]).then((result) => Number(result?.[0]?.count || 0)),
         Employee.countDocuments({ isActive: true }),
         Service.countDocuments({ isActive: true }),
+        Guest.aggregate([
+          {
+            $match: {
+              checkInAt: { $gte: reportStart, $lt: reportEnd },
+              status: { $in: ["active", "checked_out"] },
+            },
+          },
+          {
+            $facet: {
+              totals: [{
+                $group: {
+                  _id: null,
+                  guestCount: { $sum: 1 },
+                  sales: { $sum: { $ifNull: ["$totalAmount", 0] } },
+                  paid: { $sum: { $ifNull: ["$paidAmount", 0] } },
+                  debt: { $sum: { $ifNull: ["$debtAmount", 0] } },
+                  debtorCount: { $sum: { $cond: [{ $gt: ["$debtAmount", 0] }, 1, 0] } },
+                  over7Days: { $sum: { $cond: [{ $and: [
+                    { $gt: ["$debtAmount", 0] },
+                    { $lt: ["$checkInAt", moment(reportEnd).subtract(7, "days").toDate()] },
+                  ] }, 1, 0] } },
+                  paymentCount: { $sum: { $size: { $ifNull: ["$payments", []] } } },
+                },
+              }],
+              paymentMethods: [
+                { $unwind: "$payments" },
+                { $group: { _id: "$payments.type", amount: { $sum: "$payments.amount" } } },
+              ],
+              byRoom: [
+                { $group: { _id: "$room", sales: { $sum: { $ifNull: ["$totalAmount", 0] } } } },
+                { $lookup: { from: "rooms", localField: "_id", foreignField: "_id", as: "room" } },
+                { $unwind: "$room" },
+                { $project: { sales: 1, roomNumber: "$room.roomNumber" } },
+                { $sort: { sales: -1 } },
+              ],
+              byCategory: [
+                { $lookup: { from: "rooms", localField: "room", foreignField: "_id", as: "room" } },
+                { $unwind: "$room" },
+                { $group: { _id: "$room.category", sales: { $sum: { $ifNull: ["$totalAmount", 0] } } } },
+                { $sort: { sales: -1 } },
+              ],
+              services: [
+                { $unwind: "$services" },
+                { $group: { _id: null, count: { $sum: 1 }, totalAmount: { $sum: "$services.totalAmount" } } },
+              ],
+              vip: [{ $match: { vip: true } }, { $count: "count" }],
+              blacklist: [{ $match: { isBlacklisted: true } }, { $count: "count" }],
+            },
+          },
+        ]).then((result) => result?.[0] || {}),
       ]);
 
     const paymentTotals = paymentsAgg?.totals?.[0] || {};
@@ -578,6 +626,19 @@ const getReportsSummary = async (req, res) => {
     const arrivedCount = Number(guestStats?.arrived?.[0]?.count || 0);
     const leftCount = Number(guestStats?.left?.[0]?.count || 0);
     const debtors = guestStats?.debtors?.[0] || {};
+    const arrivalsTotals = arrivalsAgg?.totals?.[0] || {};
+    const arrivalsTopRoom = arrivalsAgg?.byRoom?.[0] || {};
+    const arrivalsTopCategory = arrivalsAgg?.byCategory?.[0] || {};
+    const arrivalsServices = arrivalsAgg?.services?.[0] || {};
+    const arrivalsPaymentMethods = (arrivalsAgg?.paymentMethods || []).reduce((totals, item) => {
+      const type = String(item?._id || "").toLowerCase();
+      const amount = Number(item?.amount || 0);
+      if (type === "naqd" || type === "cash") totals.cash += amount;
+      else if (type === "karta" || type === "card") totals.card += amount;
+      else if (type === "click") totals.click += amount;
+      else if (type === "bank" || type === "transfer") totals.transfer += amount;
+      return totals;
+    }, { cash: 0, card: 0, click: 0, transfer: 0 });
     const vipCount = Number(guestStats?.vip?.[0]?.count || 0);
 
     return response.success(res, "Hisobotlar summary ma'lumotlari", {
@@ -589,22 +650,31 @@ const getReportsSummary = async (req, res) => {
       checkoutTime: hotelSettings.checkoutTime,
       timezone: TIMEZONE,
       generatedAt: new Date().toISOString(),
+      arrivals: {
+        guestCount: Number(arrivalsTotals.guestCount || 0),
+        sales: Number(arrivalsTotals.sales || 0),
+        paid: Number(arrivalsTotals.paid || 0),
+        debt: Number(arrivalsTotals.debt || 0),
+        debtorCount: Number(arrivalsTotals.debtorCount || 0),
+        paymentCount: Number(arrivalsTotals.paymentCount || 0),
+        paymentMethods: arrivalsPaymentMethods,
+      },
       sections: {
         finance: {
           paymentRegistry: {
-            count: Number(paymentTotals?.count || 0),
-            totalAmount: Number(paymentTotals?.totalAmount || 0),
+            count: Number(arrivalsTotals.paymentCount || 0),
+            totalAmount: Number(arrivalsTotals.paid || 0),
           },
-          paymentMethods,
+          paymentMethods: arrivalsPaymentMethods,
           roomRevenue: {
-            activeRoomsCount: Number(paymentsAgg?.byRoom?.length || 0),
-            topRoomNumber: topRoom?._id || "-",
-            topRoomAmount: Number(topRoom?.totalAmount || 0),
+            activeRoomsCount: Number(arrivalsAgg?.byRoom?.length || 0),
+            topRoomNumber: arrivalsTopRoom.roomNumber || "-",
+            topRoomAmount: Number(arrivalsTopRoom.sales || 0),
           },
           categoryRevenue: {
-            categoriesCount: Number(paymentsAgg?.byCategory?.length || 0),
-            topCategory: topCategory?._id || "-",
-            topCategoryAmount: Number(topCategory?.totalAmount || 0),
+            categoriesCount: Number(arrivalsAgg?.byCategory?.length || 0),
+            topCategory: arrivalsTopCategory._id || "-",
+            topCategoryAmount: Number(arrivalsTopCategory.sales || 0),
           },
           profitLoss: {
             revenue: Number(paymentTotals?.totalAmount || 0),
@@ -639,20 +709,20 @@ const getReportsSummary = async (req, res) => {
         },
         guests: {
           guestFlow: {
-            arrived: arrivedCount,
+            arrived: Number(arrivalsTotals.guestCount || 0),
             left: leftCount,
           },
           debtAging: {
-            count: Number(debtors?.count || 0),
-            totalDebt: Number(debtors?.totalDebt || 0),
-            over7Days: Number(debtors?.over7Days || 0),
+            count: Number(arrivalsTotals.debtorCount || 0),
+            totalDebt: Number(arrivalsTotals.debt || 0),
+            over7Days: Number(arrivalsTotals.over7Days || 0),
           },
           vipGuests: {
-            count: vipCount,
+            count: Number(arrivalsAgg?.vip?.[0]?.count || 0),
             pendingRequests: Number(vipPendingCount || 0),
           },
           blacklist: {
-            count: Number(blacklistedCount || 0),
+            count: Number(arrivalsAgg?.blacklist?.[0]?.count || 0),
           },
           loyalGuests: {
             repeatGuests: Number(loyalGuestsCount || 0),
@@ -660,8 +730,8 @@ const getReportsSummary = async (req, res) => {
         },
         extra: {
           servicesRevenue: {
-            count: Number(servicesAgg?.count || 0),
-            totalAmount: Number(servicesAgg?.totalAmount || 0),
+            count: Number(arrivalsServices.count || 0),
+            totalAmount: Number(arrivalsServices.totalAmount || 0),
             activeServices: Number(activeServices || 0),
           },
           employeeActivity: {
