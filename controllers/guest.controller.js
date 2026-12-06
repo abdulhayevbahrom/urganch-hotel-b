@@ -784,15 +784,12 @@ const buildGuestsFilter = async ({
   if (startDate || endDate) {
     filter.checkInAt = {};
     if (startDate) {
-      const from = new Date(startDate);
-      if (!Number.isNaN(from.getTime())) filter.checkInAt.$gte = from;
+      const from = moment.tz(startDate, "YYYY-MM-DD", true, TIMEZONE);
+      if (from.isValid()) filter.checkInAt.$gte = from.startOf("day").toDate();
     }
     if (endDate) {
-      const to = new Date(endDate);
-      if (!Number.isNaN(to.getTime())) {
-        to.setHours(23, 59, 59, 999);
-        filter.checkInAt.$lte = to;
-      }
+      const to = moment.tz(endDate, "YYYY-MM-DD", true, TIMEZONE);
+      if (to.isValid()) filter.checkInAt.$lt = to.add(1, "day").startOf("day").toDate();
     }
     if (Object.keys(filter.checkInAt).length === 0) delete filter.checkInAt;
   }
@@ -945,9 +942,20 @@ const getGuests = async (req, res) => {
       guestsQuery.skip((page - 1) * limit).limit(limit);
     }
 
-    const [itemsRaw, total] = await Promise.all([
+    const [itemsRaw, total, historyTotals] = await Promise.all([
       guestsQuery.lean(),
       Guest.countDocuments(filter),
+      tab === "history"
+        ? Guest.aggregate([
+            { $match: filter },
+            { $group: {
+              _id: null,
+              sales: { $sum: { $ifNull: ["$totalAmount", 0] } },
+              paid: { $sum: { $ifNull: ["$paidAmount", 0] } },
+              debt: { $sum: { $ifNull: ["$debtAmount", 0] } },
+            } },
+          ])
+        : Promise.resolve([]),
     ]);
 
     const totalPages = Math.max(Math.ceil(total / limit), 1);
@@ -1018,6 +1026,11 @@ const getGuests = async (req, res) => {
         total,
         totalPages,
       },
+      historyTotals: tab === "history" ? {
+        sales: Number(historyTotals?.[0]?.sales || 0),
+        paid: Number(historyTotals?.[0]?.paid || 0),
+        debt: Number(historyTotals?.[0]?.debt || 0),
+      } : undefined,
     });
   } catch (error) {
     return response.serverError(res, error.message);
