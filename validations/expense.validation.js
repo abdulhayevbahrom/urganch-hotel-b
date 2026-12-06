@@ -12,6 +12,16 @@ const createExpenseSchema = {
   },
 };
 
+const createCashExpenseSchema = {
+  ...createExpenseSchema,
+  properties: {
+    ...createExpenseSchema.properties,
+    category: { type: "string", enum: ["Oylik", "Xo'jalik", "Ta'mirlash", "Boshqa"] },
+    employeeId: { type: "string", pattern: "^[0-9a-fA-F]{24}$" },
+    month: { type: "string", pattern: "^\\d{4}-\\d{2}$" },
+  },
+};
+
 const updateExpenseSchema = {
   type: "object",
   additionalProperties: false,
@@ -52,6 +62,7 @@ const deleteExpensesBulkSchema = {
 
 module.exports = {
   createExpenseSchema,
+  createCashExpenseSchema,
   updateExpenseSchema,
   expenseIdParamsSchema,
   deleteExpensesBulkSchema,

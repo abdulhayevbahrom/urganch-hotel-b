@@ -46,10 +46,14 @@ const expenseSchema = new mongoose.Schema(
       firstname: { type: String, default: "" },
       lastname: { type: String, default: "" },
     },
+    cashRegister: { type: Boolean, default: false },
+    cashStatus: { type: String, enum: ["open", "submitted", "approved"], default: "open" },
+    cashClosure: { type: mongoose.Schema.Types.ObjectId, ref: "CashClosure", default: null },
   },
   { timestamps: true },
 );
 
 expenseSchema.index({ spentAt: -1, createdAt: -1 });
+expenseSchema.index({ cashRegister: 1, cashStatus: 1, "createdBy.userId": 1 });
 
 module.exports = mongoose.model("Expense", expenseSchema);

@@ -613,7 +613,9 @@ const getDashboardSummary = async (req, res) => {
     const salariesPaid = payrollTotals.paid;
     const payrollFund = activeEmployees.reduce((sum, employee) => sum + Number(employee.salary || 0), 0);
     const monthlyExpenses = expensesTotal;
-    const balance = monthRevenue - monthlyExpenses - salariesPaid;
+    const cashierSalaryInPayroll = currentPayrolls.reduce((sum, payroll) => sum +
+      (payroll.actions || []).reduce((paid, action) => paid + (action.type === "payment" && action.cashExpense ? Number(action.amount || 0) : 0), 0), 0);
+    const balance = monthRevenue - monthlyExpenses - salariesPaid + cashierSalaryInPayroll;
     const monthlyChart = {
       labels: Array.from({ length: daysInMonth }, (_, index) => String(index + 1)),
       revenue: monthlySeries.map((item) => Number(item?.value || 0)),

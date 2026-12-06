@@ -409,6 +409,7 @@ const createPayroll = async (req, res) => {
 
 const deletePayroll = async (req, res) => {
   try {
+    if (await Payroll.exists({ _id: req.params.id, "actions.cashExpense": { $ne: null } })) return response.error(res, "Kassa oyligi bor, oylikni o'chirish mumkin emas");
     const payroll = await Payroll.findByIdAndDelete(req.params.id);
     if (!payroll) return response.notFound(res, "Oylik topilmadi");
     return response.success(res, "Oylik o'chirildi");
@@ -455,6 +456,7 @@ const updatePayrollAction = async (req, res) => {
 
     const action = findPayrollAction(payroll, req.params.actionId);
     if (!action) return response.notFound(res, "Oylik amali topilmadi");
+    if (action.cashExpense) return response.error(res, "Kassadan berilgan oylik o'zgartirilmaydi");
 
     action.amount = Number(req.body.amount || 0);
     if (action.type === "payment") action.paymentType = req.body.paymentType || "naqd";
@@ -476,6 +478,7 @@ const deletePayrollAction = async (req, res) => {
 
     const action = findPayrollAction(payroll, req.params.actionId);
     if (!action) return response.notFound(res, "Oylik amali topilmadi");
+    if (action.cashExpense) return response.error(res, "Kassadan berilgan oylik o'chirilmaydi");
     action.deleteOne();
     syncPayrollTotals(payroll);
     await payroll.save();

@@ -22,6 +22,7 @@ const {
 } = require("../validations/room.validation");
 const {
   createExpenseSchema,
+  createCashExpenseSchema,
   updateExpenseSchema,
   expenseIdParamsSchema,
   deleteExpensesBulkSchema,
@@ -70,6 +71,7 @@ const {
 } = require("../middleware/roomImageUpload.middleware");
 const {
   createExpense,
+  createCashExpense,
   getExpenses,
   updateExpense,
   deleteExpense,
@@ -233,6 +235,7 @@ router.put(
 );
 router.delete("/room/:id", validate(roomIdParamsSchema, "params"), deleteRoom);
 router.post("/expense", validate(createExpenseSchema), createExpense);
+router.post("/cash/expense", requireSection("cash"), validate(createCashExpenseSchema), createCashExpense);
 router.get("/dashboard", getDashboardSummary);
 router.get("/cash", requireSection("cash"), getCashSummary);
 router.get("/cash/daily-control", requireSection("cash"), getDailyCashControl);

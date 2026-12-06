@@ -2,6 +2,8 @@ const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const CashClosure = require("../model/CashClosure");
 const CashTransaction = require("../model/CashTransaction");
+const Expense = require("../model/Expense");
+const { sumExpenses, subtractTotals, getOpenExpenses } = require("../utils/cashExpenses");
 const Guest = require("../model/Guest");
 const Room = require("../model/Room");
 const response = require("../utils/response");
@@ -59,7 +61,7 @@ const getCashSummary = async (req, res) => {
       status: "open",
       "cashier.userId": String(req.admin.id || ""),
     };
-    const [openTransactions, ownTotalsRows, submittedClosures, recentClosures, cashierSummaries] = await Promise.all([
+    const [openTransactions, ownTotalsRows, submittedClosures, recentClosures, cashierSummaries, cashExpenses, recentExpenses, lifetimeIncomeRows, lifetimeExpenseRows, lifetimeSubmittedRows] = await Promise.all([
       CashTransaction.find(ownOpenFilter)
         .sort({ paidAt: -1 })
         .skip((page - 1) * limit)
@@ -92,6 +94,22 @@ const getCashSummary = async (req, res) => {
             { $sort: { total: -1 } },
           ])
         : Promise.resolve([]),
+      Expense.find({ cashRegister: true, cashStatus: "open", ...(!canSeeAllCash(req.admin) ? { "createdBy.userId": String(req.admin.id || "") } : {}) })
+        .sort({ spentAt: -1 }).lean(),
+      Expense.find({ cashRegister: true, ...(!canSeeAllCash(req.admin) ? { "createdBy.userId": String(req.admin.id || "") } : {}) })
+        .sort({ spentAt: -1 }).limit(100).lean(),
+      CashTransaction.aggregate([
+        { $match: !canSeeAllCash(req.admin) ? { "cashier.userId": String(req.admin.id || "") } : {} },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ]),
+      Expense.aggregate([
+        { $match: { cashRegister: true, ...(!canSeeAllCash(req.admin) ? { "createdBy.userId": String(req.admin.id || "") } : {}) } },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ]),
+      CashClosure.aggregate([
+        { $match: { status: { $in: ["submitted", "approved"] }, ...(!canSeeAllCash(req.admin) ? { "cashier.userId": String(req.admin.id || "") } : {}) } },
+        { $group: { _id: "$status", total: { $sum: "$totals.total" } } },
+      ]),
     ]);
 
     const guestIds = openTransactions
@@ -107,17 +125,25 @@ const getCashSummary = async (req, res) => {
       guests.map((guest) => [String(guest._id), guest.room?.roomNumber ?? null]),
     );
     const ownTotals = ownTotalsRows[0] || { ...emptyTotals(), count: 0 };
+    const ownExpenses = cashExpenses.filter((item) => item.createdBy?.userId === String(req.admin.id || ""));
+    const ownExpenseTotals = sumExpenses(ownExpenses);
+    const ownBalance = subtractTotals(ownTotals, ownExpenseTotals);
+    const summaryByCashier = new Map(cashierSummaries.map((item) => [String(item._id), item]));
+    for (const item of cashExpenses) {
+      const id = String(item.createdBy?.userId || "");
+      if (!summaryByCashier.has(id)) summaryByCashier.set(id, { _id: id, cashier: item.createdBy, ...emptyTotals(), count: 0 });
+    }
+    const cashierBalances = [...summaryByCashier.values()].map((item) => {
+      const spent = sumExpenses(cashExpenses.filter((expense) => expense.createdBy?.userId === String(item._id)));
+      return { ...item, income: { naqd: item.naqd, karta: item.karta, click: item.click, bank: item.bank, total: item.total }, spent, ...subtractTotals(item, spent) };
+    });
     const totalPages = Math.max(Math.ceil(Number(ownTotals.count || 0) / limit), 1);
 
     return response.success(res, "Kassa ma'lumotlari", {
       open: {
-        totals: {
-          naqd: Number(ownTotals.naqd || 0),
-          karta: Number(ownTotals.karta || 0),
-          click: Number(ownTotals.click || 0),
-          bank: Number(ownTotals.bank || 0),
-          total: Number(ownTotals.total || 0),
-        },
+        totals: ownBalance,
+        income: ownTotals,
+        spent: ownExpenseTotals,
         count: Number(ownTotals.count || 0),
         transactions: openTransactions.map((item) => ({
           ...item,
@@ -131,7 +157,14 @@ const getCashSummary = async (req, res) => {
       },
       submitted: submittedClosures,
       recentClosures,
-      cashierSummaries,
+      cashierSummaries: cashierBalances,
+      cashExpenses: recentExpenses,
+      lifetime: {
+        income: Number(lifetimeIncomeRows[0]?.total || 0),
+        spent: Number(lifetimeExpenseRows[0]?.total || 0),
+        pending: Number(lifetimeSubmittedRows.find((row) => row._id === "submitted")?.total || 0),
+        approved: Number(lifetimeSubmittedRows.find((row) => row._id === "approved")?.total || 0),
+      },
       canApprove: canSeeAllCash(req.admin),
     });
   } catch (error) {
@@ -247,11 +280,29 @@ const closeCash = async (req, res) => {
         status: "open",
         "cashier.userId": userId,
       }).sort({ paidAt: 1, _id: 1 }).session(session);
+      const expenses = await getOpenExpenses(userId, session);
       if (!openTransactions.length) {
         throw new Error("Yopiladigan ochiq to'lovlar yo'q");
       }
 
-      const { totals, allocations } = planCashClosure(openTransactions, req.body.amounts);
+      const expenseTotals = sumExpenses(expenses);
+      const gross = openTransactions.reduce((totals, item) => {
+        totals[item.paymentType] += getOpenCashAmount(item);
+        return totals;
+      }, { naqd: 0, karta: 0, click: 0, bank: 0 });
+      for (const type of PAYMENT_TYPES) {
+        const requested = Number(req.body.amounts?.[type] ?? (gross[type] - expenseTotals[type]));
+        if (!Number.isFinite(requested) || requested < 0 || requested > gross[type] - expenseTotals[type]) {
+          const error = new Error("Topshiriladigan summa kassadagi qoldiqdan oshmasligi kerak");
+          error.code = "CASH_CLOSE_INVALID";
+          throw error;
+        }
+      }
+      const grossRequested = req.body.amounts === undefined ? undefined : Object.fromEntries(
+        PAYMENT_TYPES.map((type) => [type, Number(req.body.amounts[type] || 0) + expenseTotals[type]]),
+      );
+      const { totals: allocatedTotals, allocations } = planCashClosure(openTransactions, grossRequested);
+      const totals = subtractTotals(allocatedTotals, expenseTotals);
       const closure = await CashClosure.create(
         [{
           cashier: buildCashActor(req.admin),
@@ -260,6 +311,8 @@ const closeCash = async (req, res) => {
           difference: countedCash - Number(totals.naqd || 0),
           transactionCount: allocations.length,
           allocations,
+          expenseIds: expenses.map((item) => item._id),
+          expenseTotals,
           note,
           status: "submitted",
         }],
@@ -272,6 +325,7 @@ const closeCash = async (req, res) => {
         applyCashAllocation(transaction, allocation.amount, "submit");
         await transaction.save({ session });
       }
+      await Expense.updateMany({ _id: { $in: expenses.map((item) => item._id) }, cashStatus: "open" }, { $set: { cashStatus: "submitted", cashClosure: closure[0]._id } }, { session });
 
       payload = closure[0];
     });
@@ -337,6 +391,11 @@ const decideCashClosure = async (req, res) => {
           { session },
         );
       }
+      await Expense.updateMany(
+        { _id: { $in: closure.expenseIds || [] }, cashStatus: "submitted", cashClosure: closure._id },
+        { $set: { cashStatus: action === "approve" ? "approved" : "open", cashClosure: action === "approve" ? closure._id : null } },
+        { session },
+      );
       payload = closure;
     });
 

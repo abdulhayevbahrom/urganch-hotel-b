@@ -26,6 +26,7 @@ const payrollActionSchema = new mongoose.Schema(
       trim: true,
       default: "",
     },
+    cashExpense: { type: mongoose.Schema.Types.ObjectId, ref: "Expense", default: null },
   },
   { timestamps: true },
 );

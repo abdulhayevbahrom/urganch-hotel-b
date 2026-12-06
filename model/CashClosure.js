@@ -55,6 +55,8 @@ const cashClosureSchema = new mongoose.Schema(
       }],
       default: undefined,
     },
+    expenseIds: { type: [mongoose.Schema.Types.ObjectId], default: [] },
+    expenseTotals: { type: totalsSchema, default: () => ({}) },
     note: {
       type: String,
       trim: true,
