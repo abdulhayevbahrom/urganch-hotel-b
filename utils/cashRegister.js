@@ -1,4 +1,5 @@
 const CashTransaction = require("../model/CashTransaction");
+const { ensureReceiptCounterCollection, nextReceiptNumber } = require("./receiptNumber");
 
 const buildCashActor = (user = {}) => ({
   userId: String(user.id || ""),
@@ -49,12 +50,21 @@ const recordCashTransaction = async ({
 };
 
 const createWithInitialCashPayments = async ({ model, documents, user, sourceType, title }) => {
-  if (!isCashierUser(user) || !documents.some((doc) => doc.payments?.length)) {
+  if (!documents.some((doc) => doc.payments?.length)) {
     return model.insertMany(documents, { ordered: true });
   }
 
+  if (sourceType === "guest") await ensureReceiptCounterCollection();
   return model.db.transaction(async (session) => {
+    if (sourceType === "guest") {
+      for (const document of documents) {
+        for (const payment of document.payments || []) {
+          payment.receiptNumber = await nextReceiptNumber(session);
+        }
+      }
+    }
     const created = await model.insertMany(documents, { ordered: true, session });
+    if (!isCashierUser(user)) return created;
     for (const doc of created) {
       const payment = doc.payments[0];
       if (!payment) continue;

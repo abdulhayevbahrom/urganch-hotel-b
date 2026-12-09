@@ -4,6 +4,7 @@ const mongoose = require("mongoose");
 const paymentSchema = new mongoose.Schema(
   {
     amount: { type: Number, required: true, min: 0 },
+    receiptNumber: { type: Number, default: null },
     type: {
       type: String,
       enum: ["naqd", "bank", "karta", "click"],

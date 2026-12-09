@@ -6,6 +6,7 @@ const Service = require("../model/Service");
 const mongoose = require("mongoose");
 const moment = require("moment-timezone");
 const response = require("../utils/response");
+const { ensureReceiptCounterCollection, nextReceiptNumber } = require("../utils/receiptNumber");
 const { hasFullAccess } = require("../utils/roleAccess");
 const {
   getHotelSettings,
@@ -1550,13 +1551,17 @@ const addGuestPayment = async (req, res) => {
       (sum, item) => sum + Number(item.amount || 0),
       0,
     );
-    const guest = await Guest.findById(req.params.id);
+    const [guest, hotelSettings] = await Promise.all([
+      Guest.findById(req.params.id),
+      getHotelSettings(),
+      ensureReceiptCounterCollection(),
+    ]);
     if (!guest) return response.notFound(res, "Mehmon topilmadi");
     // if (guest.status !== "active") return response.error(res, "Faqat active mehmon uchun to'lov qo'shiladi");
     if (guest.vip)
       return response.error(res, "VIP mehmon uchun to'lov olinmaydi");
 
-    await syncGuestBilling(guest);
+    await syncGuestBilling(guest, new Date(), hotelSettings);
     if (totalPayment > Number(guest.debtAmount || 0)) {
       return response.error(res, "To'lov summasi mijoz qarzidan oshmasligi kerak");
     }
@@ -1564,14 +1569,15 @@ const addGuestPayment = async (req, res) => {
     await session.withTransaction(async () => {
       guest.$session(session);
       const firstPaymentIndex = guest.payments.length;
-      paymentParts.forEach((item) => {
+      for (const item of paymentParts) {
         guest.payments.push({
           amount: item.amount,
           type: item.type,
           note,
+          receiptNumber: await nextReceiptNumber(session),
           receivedBy: buildCashActor(req.admin),
         });
-      });
+      }
       guest.paidAmount = Number(guest.paidAmount || 0) + totalPayment;
       recalcAmounts(guest);
       await guest.save({ session });
@@ -1602,11 +1608,10 @@ const addGuestPayment = async (req, res) => {
       reason: "guest_payment_added",
     });
 
-    const populated = await Guest.findById(guest._id).populate("room").lean();
     return response.success(
       res,
       "To'lov qo'shildi",
-      attachGuestRuntimeFlags(populated),
+      attachGuestRuntimeFlags(guest.toObject()),
     );
   } catch (error) {
     return response.serverError(res, error.message);

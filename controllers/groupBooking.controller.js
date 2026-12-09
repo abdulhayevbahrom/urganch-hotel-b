@@ -7,6 +7,7 @@ const response = require("../utils/response");
 const { syncRoomsOccupancyByIds } = require("../utils/roomOccupancy");
 const { getHotelSettings, applyTimeToDate, parseTime } = require("../utils/hotelSettings");
 const { buildCashActor, recordCashTransaction } = require("../utils/cashRegister");
+const { ensureReceiptCounterCollection, nextReceiptNumber } = require("../utils/receiptNumber");
 
 const parseBookingStart = (value, checkinTime = "09:00") => {
   const date = new Date(value);
@@ -240,6 +241,7 @@ const addGroupPayment = async (req, res) => {
       );
     }
 
+    await ensureReceiptCounterCollection();
     await session.withTransaction(async () => {
       const baseShare = Math.floor(amount / guests.length);
       let remainder = amount - baseShare * guests.length;
@@ -250,6 +252,7 @@ const addGroupPayment = async (req, res) => {
           amount: share,
           type: req.body.type,
           note: req.body.note || `Guruh to'lovi: ${group.name}`,
+          receiptNumber: await nextReceiptNumber(session),
           receivedBy: buildCashActor(req.admin),
         });
         guest.paidAmount = Number(guest.paidAmount || 0) + share;
